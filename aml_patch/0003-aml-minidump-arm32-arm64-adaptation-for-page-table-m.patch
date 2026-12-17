@@ -1,0 +1,648 @@
+From d8734b912efbee35c6df68f623f44626c828836a Mon Sep 17 00:00:00 2001
+From: "dongqing.li" <dongqing.li@amlogic.com>
+Date: Tue, 15 Dec 2026 11:21:13 +0800
+Subject: [PATCH 1/2] aml: minidump arm32/arm64 adaptation for page-table
+ mapped segments
+
+netdump: store each PT_LOAD's ELF p_vaddr span and fall back to
+vaddr-span matching in read_netdump() when the physical lookup
+misses: page-table mapped windows (e.g. per-cpu units collected
+with their true paddr) are not reachable through the arithmetic
+linear-map translation.
+
+arm: override modules_vaddr/modules_end from the vmcoreinfo
+NUMBER(MODULES_VADDR)/NUMBER(MODULES_END) notes. AML 6.12 arm32
+keeps the module band below PAGE_OFFSET (PAGE_OFFSET-SZ_64M ..
+PAGE_OFFSET-PMD_SIZE), outside the default 16MB window under
+kvbase, so arm_is_kvaddr() rejected every module-space read.
+
+task: safe_stack_dump() pre-checks per-page accessibility before
+raw_stack_dump() in get_active_set_panic_task(), so one unmapped
+stack page (freed module-band hole) no longer aborts session init
+via FAULT_ON_ERROR.
+
+Makefile: arm32 static build defaults (-m32, gdb-16.2, static link
+against the i386 libs).
+
+Additional fixes carried by this patch:
+- arm: fall back to the ELF NT_PRSTATUS notes when the kernel has no
+  CONFIG_CRASH_CORE crash_notes symbol.
+- gdb_interface: quiet the expected gdb probe read errors during dis,
+  and serve .text bytes missing from a compact minidump from the
+  vmlinux BFD sections.
+- kernel: irq -s uses OFFSET(irq_domain_revmap) for the revmap array
+  and terminates the irq_domain_list walk at the list head.
+- memory: kmem -v falls back to the static "single" vmap_node on arm32
+  6.12, and kmem -s guards cpu partial list loops against unreadable
+  page.next entries.
+- tools: percpu_counter_sum_positive tolerates transient NULL or
+  unmapped per-cpu counter storage.
+- Makefile: gdb_interface.o gets the bfd/gdb include directories.
+
+Signed-off-by: dongqing.li <dongqing.li@amlogic.com>
+---
+ Makefile        | 22 +++++++--------
+ arm.c           | 64 ++++++++++++++++++++++++++++++++++++++++++-
+ gdb_interface.c | 72 +++++++++++++++++++++++++++++++++++++++++++++++++
+ kernel.c        | 23 ++++++++--------
+ memory.c        | 46 ++++++++++++++++++++++++-------
+ netdump.c       | 37 +++++++++++++++++++++++++
+ netdump.h       | 11 ++++++++
+ task.c          | 24 ++++++++++++++---
+ tools.c         | 30 ++++++++++++++++-----
+ 9 files changed, 287 insertions(+), 42 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 869bbf9..85a577b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -24,8 +24,8 @@ PROGRAM=crash
+ # Supported targets: X86 ALPHA PPC IA64 PPC64 SPARC64
+ # TARGET and GDB_CONF_FLAGS will be configured automatically by configure
+ #
+-TARGET=
+-GDB_CONF_FLAGS=
++TARGET=ARM
++GDB_CONF_FLAGS=--target=arm-elf-linux CFLAGS=-m32 CXXFLAGS=-m32
+ 
+ # Supported arches for cross compilation: x86_64, x86, aarch64, s390x,
+ # powerpc64, alpha, sparc64, mips, riscv64
+@@ -81,10 +81,10 @@ endif
+ #
+ # GDB, GDB_FILES, GDB_OFILES and GDB_PATCH_FILES will be configured automatically by configure 
+ #
+-GDB=
+-GDB_FILES=
+-GDB_OFILES=
+-GDB_PATCH_FILES=
++GDB=gdb-16.2
++GDB_FILES=${GDB_16.2_FILES}
++GDB_OFILES=${GDB_16.2_OFILES}
++GDB_PATCH_FILES=gdb-16.2.patch
+ 
+ #
+ # Default installation directory
+@@ -92,7 +92,7 @@ GDB_PATCH_FILES=
+ INSTALLDIR=${DESTDIR}/usr/bin
+ 
+ # LDFLAGS will be configured automatically by configure
+-LDFLAGS=
++LDFLAGS=-static -static-libgcc -s -L/lib/i386-linux-gnu -lmpfr -lgmp -ldl -lm -ltinfo
+ 
+ GENERIC_HFILES=defs.h xen_hyper_defs.h xen_dom0.h
+ MCORE_HFILES=va_server.h vas_crash.h
+@@ -243,7 +243,7 @@ GDB_16.2_OFILES=${GDB}/gdb/symtab.o crash_target.o
+ # 
+ # GDB_FLAGS is passed up from the gdb Makefile.
+ #
+-GDB_FLAGS=
++GDB_FLAGS=-DGDB_16_2
+ 
+ #
+ # WARNING_OPTIONS and WARNING_ERROR are both applied on a per-file basis. 
+@@ -256,11 +256,11 @@ GDB_FLAGS=
+ #WARNING_ERROR=-Werror
+ 
+ # TARGET_CFLAGS will be configured automatically by configure
+-TARGET_CFLAGS=
++TARGET_CFLAGS=-m32 -D_FILE_OFFSET_BITS=64
+ 
+ CRASH_CFLAGS=-g -D${TARGET} ${TARGET_CFLAGS} ${GDB_FLAGS} ${CFLAGS}
+ 
+-GPL_FILES=
++GPL_FILES=COPYING3
+ TAR_FILES=${SOURCE_FILES} Makefile ${GPL_FILES} README crash-release crash.8 \
+ 	${EXTENSION_SOURCE_FILES} ${MEMORY_DRIVER_FILES}
+ CSCOPE_FILES=${SOURCE_FILES}
+@@ -424,7 +424,7 @@ printk.o: ${GENERIC_HFILES} printk.c
+ 	${CC} -c ${CRASH_CFLAGS} printk.c -I${GDB_INCLUDE_DIRECTORY} ${WARNING_OPTIONS} ${WARNING_ERROR}
+ 
+ gdb_interface.o: ${GENERIC_HFILES} gdb_interface.c
+-	${CC} -c ${CRASH_CFLAGS} gdb_interface.c ${WARNING_OPTIONS} ${WARNING_ERROR}
++	${CC} -c ${CRASH_CFLAGS} gdb_interface.c -I${BFD_DIRECTORY} -I${GDB_INCLUDE_DIRECTORY} ${WARNING_OPTIONS} ${WARNING_ERROR}
+ 
+ va_server.o: ${MCORE_HFILES} va_server.c
+ 	${CC} -c ${CRASH_CFLAGS} va_server.c ${WARNING_OPTIONS} ${WARNING_ERROR}
+diff --git a/arm.c b/arm.c
+index 33c8cd4..f78476c 100644
+--- a/arm.c
++++ b/arm.c
+@@ -342,6 +342,25 @@ arm_init(int when)
+ 		else
+ 			machdep->machspec->modules_vaddr = vaddr;
+ 
++		/*
++		 * Amlogic 6.12 arm32 keeps the module band below PAGE_OFFSET
++		 * (MODULES_VADDR = PAGE_OFFSET - SZ_64M, MODULES_END =
++		 * PAGE_OFFSET - PMD_SIZE); the defaults above only cover the
++		 * 16MB window under kvbase, so arm_is_kvaddr() rejected every
++		 * module-space read. Override both ends from the vmcoreinfo
++		 * note when the kernel exported them.
++		 */
++		if ((string = pc->read_vmcoreinfo("NUMBER(MODULES_VADDR)"))) {
++			machdep->machspec->modules_vaddr =
++				htol(string, QUIET, NULL);
++			free(string);
++		}
++		if ((string = pc->read_vmcoreinfo("NUMBER(MODULES_END)"))) {
++			machdep->machspec->modules_end =
++				htol(string, QUIET, NULL);
++			free(string);
++		}
++
+ 		/*
+ 		 * crash_notes contains machine specific information about the
+ 		 * crash. In particular, it contains CPU registers at the time
+@@ -552,8 +571,51 @@ arm_get_crash_notes(void)
+ 	ulong *notes_ptrs;
+ 	ulong i, found;
+ 
+-	if (!symbol_exists("crash_notes"))
++	/*
++	 * A minidump elf carries the panic registers in its NT_PRSTATUS
++	 * notes but the kernel was built without CONFIG_CRASH_CORE, so the
++	 * crash_notes per-cpu symbol does not exist. Fall back to the dump
++	 * notes (kdump/diskdump path), mirroring arm64_get_crash_notes().
++	 */
++	if (!symbol_exists("crash_notes")) {
++		if (DISKDUMP_DUMPFILE() || KDUMP_DUMPFILE()) {
++			if (!(panic_task_regs = calloc((size_t)kt->cpus,
++			    sizeof(*panic_task_regs))))
++				error(FATAL,
++				      "cannot calloc panic_task_regs space\n");
++
++			for (i = found = 0; i < kt->cpus; i++) {
++				if (DISKDUMP_DUMPFILE())
++					note = diskdump_get_prstatus_percpu(i);
++				else if (KDUMP_DUMPFILE())
++					note = netdump_get_prstatus_percpu(i);
++
++				if (!note) {
++					error(WARNING,
++					      "cpu %d: cannot find NT_PRSTATUS note\n", i);
++					continue;
++				}
++
++				offset = sizeof(Elf32_Nhdr);
++				offset = roundup(offset + note->n_namesz, 4);
++				p = (char *)note + offset;
++
++				BCOPY(p + OFFSET(elf_prstatus_pr_reg),
++				      &panic_task_regs[i],
++				      sizeof(panic_task_regs[i]));
++
++				found++;
++			}
++			if (!found) {
++				free(panic_task_regs);
++				panic_task_regs = NULL;
++			}
++		}
++		if (!panic_task_regs)
++			return;
++		ms->crash_task_regs = panic_task_regs;
+ 		return;
++	}
+ 
+ 	crash_notes = symbol_value("crash_notes");
+ 
+diff --git a/gdb_interface.c b/gdb_interface.c
+index 9f76f85..e8bd495 100644
+--- a/gdb_interface.c
++++ b/gdb_interface.c
+@@ -16,6 +16,13 @@
+  */
+ 
+ #include "defs.h"
++#if defined(GDB_7_6) || defined(GDB_10_2) || defined(GDB_16_2)
++#define __CONFIG_H__ 1
++#include "config.h"
++#endif
++#include "bfd.h"
++
++static int gdb_readmem_from_vmlinux(ulong, void *, int);
+ 
+ #if !defined(GDB_10_2) && !defined(GDB_16_2)
+ static void exit_after_gdb_info(void);
+@@ -847,6 +854,14 @@ gdb_readmem_callback(ulong addr, void *buf, int len, int write)
+ 	readflags = pc->curcmd_flags & PARTIAL_READ_OK ?
+ 		RETURN_ON_ERROR|RETURN_PARTIAL : RETURN_ON_ERROR;
+ 
++	/*
++	 * disassembling from vmlinux falls back to the symbol file when a
++	 * text page is absent from a compact minidump; the gdb target
++	 * probe failure is expected, do not print a read error.
++	 */
++	if (STREQ(pc->curcmd, "dis"))
++		readflags |= QUIET;
++
+ 	if (STREQ(pc->curcmd, "bpf") && pc->curcmd_private &&
+ 	    (addr > (ulong)pc->curcmd_private))
+ 		readflags |= QUIET;
+@@ -868,6 +883,17 @@ gdb_readmem_callback(ulong addr, void *buf, int len, int write)
+ 	} else
+ 		memtype = KVADDR;
+ 
++	if (STREQ(pc->curcmd, "dis") && memtype == KVADDR) {
++		if (readmem(addr, memtype, buf, len, "gdb_readmem_callback",
++		    readflags))
++			return TRUE;
++		if (gdb_readmem_from_vmlinux(addr, buf, len))
++			return TRUE;
++		readmem(addr, memtype, buf, len, "gdb_readmem_callback",
++		    RETURN_ON_ERROR);
++		return FALSE;
++	}
++
+ 	if (CRASHDEBUG(1))
+ 		console("gdb_readmem_callback[%d]: %lx %d\n", 
+ 			memtype, addr, len);
+@@ -912,6 +938,52 @@ gdb_readmem_callback(ulong addr, void *buf, int len, int write)
+ 		"gdb_readmem_callback", readflags));
+ }
+ 
++/*
++ * A compact minidump drops the head of the kernel image .text (the
++ * symbol file still has .text and its symbols).  gdb asks the target
++ * layer for code bytes while disassembling; when the dump has no page
++ * for the address, serve the bytes from the matching vmlinux section.
++ */
++struct gdb_vmlinux_mem {
++	ulong addr;
++	void *buf;
++	int len;
++	int found;
++};
++
++static void
++gdb_vmlinux_section_read(struct bfd *bfd, asection *sect, void *obj)
++{
++	struct gdb_vmlinux_mem *ctx = obj;
++	bfd_vma vma;
++	bfd_size_type size;
++
++	if (ctx->found || !(bfd_section_flags(sect) & SEC_HAS_CONTENTS))
++		return;
++	vma = bfd_section_vma(sect);
++	size = bfd_section_size(sect);
++	if (ctx->addr < (ulong)vma ||
++	    ctx->addr + ctx->len > (ulong)vma + (ulong)size)
++		return;
++	if (bfd_get_section_contents(bfd, sect, ctx->buf,
++				     (bfd_vma)(ctx->addr - vma),
++				     (bfd_size_type)ctx->len))
++		ctx->found = 1;
++}
++
++static int
++gdb_readmem_from_vmlinux(ulong addr, void *buf, int len)
++{
++	struct bfd *bfd = st->bfd_orig ? : st->bfd;
++	struct gdb_vmlinux_mem ctx = { .addr = addr, .buf = buf, .len = len };
++
++	if (!bfd || len <= 0)
++		return FALSE;
++
++	bfd_map_over_sections(bfd, gdb_vmlinux_section_read, &ctx);
++	return ctx.found;
++}
++
+ /*
+  *  Machine-specific line-number pc section range verifier.
+  */
+diff --git a/kernel.c b/kernel.c
+index f49d42c..144ae43 100644
+--- a/kernel.c
++++ b/kernel.c
+@@ -7657,7 +7657,6 @@ static void show_interrupts_via_domains(ulong *cpus)
+ 	int ncpus = 4;
+ 	int irq_count = 0;
+ 	char domain_name[128];
+-	int first_iter = 1;
+ 
+ 	struct irq_info {
+ 		int virq;
+@@ -7673,20 +7672,23 @@ static void show_interrupts_via_domains(ulong *cpus)
+ 		return;
+ 	}
+ 
+-	readmem(symbol_value("irq_domain_list"), KVADDR, &domain_addr,
++	first_domain_addr = symbol_value("irq_domain_list");
++	readmem(first_domain_addr, KVADDR, &domain_addr,
+ 		sizeof(ulong), "irq_domain_list", FAULT_ON_ERROR);
+ 
+-	while (domain_addr && is_kvaddr(domain_addr)) {
+-		if (first_iter) {
+-			first_domain_addr = domain_addr;
+-			first_iter = 0;
+-		}
+-
++	while (domain_addr && is_kvaddr(domain_addr) &&
++	       domain_addr != first_domain_addr) {
+ 		domain_addr -= OFFSET(irq_domain_link);
+ 		readmem(domain_addr + OFFSET(irq_domain_revmap_size), KVADDR, &revmap_size,
+ 			sizeof(ulong), "irq_domain revmap_size", FAULT_ON_ERROR);
+ 
+-		revmap_array_addr = domain_addr + SIZE(irq_domain);
++		/* revmap[] starts at OFFSET(irq_domain_revmap); SIZE()
++		 * includes tail padding and shifted the 32-bit array by
++		 * 4 bytes.
++		 */
++		revmap_array_addr = domain_addr +
++			(VALID_MEMBER(irq_domain_revmap) ?
++			 OFFSET(irq_domain_revmap) : SIZE(irq_domain));
+ 		for (i = 0; i < revmap_size; i++) {
+ 			readmem(revmap_array_addr + i * sizeof(ulong), KVADDR, &irq_data_ptr,
+ 				sizeof(ulong), "irq_domain revmap[] entry", FAULT_ON_ERROR);
+@@ -7755,9 +7757,6 @@ static void show_interrupts_via_domains(ulong *cpus)
+ 
+ 		readmem(domain_addr + OFFSET(irq_domain_link), KVADDR, &domain_addr,
+ 			sizeof(ulong), "irq_domain link.next", FAULT_ON_ERROR);
+-
+-		if (domain_addr == first_domain_addr)
+-			break;
+ 	}
+ 
+ 	for (i = 0; i < irq_count - 1; i++) {
+diff --git a/memory.c b/memory.c
+index 7891978..30b71ae 100644
+--- a/memory.c
++++ b/memory.c
+@@ -479,7 +479,9 @@ vm_init(void)
+ 	    VALID_MEMBER(vmap_area_va_end) &&
+ 	    VALID_MEMBER(vmap_area_list) &&
+ 	    VALID_MEMBER(vmap_area_vm)) {
+-		if (kernel_symbol_exists("vmap_nodes")) {
++		if (kernel_symbol_exists("vmap_nodes") ||
++		    (!kernel_symbol_exists("vmap_area_list") &&
++		     kernel_symbol_exists("single"))) {
+ 			STRUCT_SIZE_INIT(vmap_node, "vmap_node");
+ 			MEMBER_OFFSET_INIT(vmap_node_busy, "vmap_node", "busy");
+ 			MEMBER_OFFSET_INIT(rb_list_head, "rb_list", "head");
+@@ -9268,8 +9270,21 @@ get_vmap_area_list_from_nodes(ulong **list_ptr)
+ 	ulong vmap_nodes, list_head;
+ 	ulong *list, *ptr;
+ 
+-	get_symbol_data("nr_vmap_nodes", sizeof(uint), &nr_vmap_nodes);
+-	get_symbol_data("vmap_nodes", sizeof(ulong), &vmap_nodes);
++	/*
++	 * arm32 6.12: vmap_nodes / nr_vmap_nodes are constant-folded
++	 * to the single static node (symbol "single", nr 1); the
++	 * generic arm64 build keeps the pointer variable. Symbol
++	 * names are checked so a nearby "single" in some other
++	 * translation unit cannot shadow a real vmap_nodes build.
++	 */
++	if (kernel_symbol_exists("vmap_nodes") &&
++	    kernel_symbol_exists("nr_vmap_nodes")) {
++		get_symbol_data("nr_vmap_nodes", sizeof(uint), &nr_vmap_nodes);
++		get_symbol_data("vmap_nodes", sizeof(ulong), &vmap_nodes);
++	} else {
++		nr_vmap_nodes = 1;
++		vmap_nodes = symbol_value("single");
++	}
+ 
+ 	/* count up all vmap_areas. */
+ 	cnt = 0;
+@@ -19479,6 +19494,7 @@ count_cpu_partial(struct meminfo *si, int cpu)
+ {
+ 	short cpu_partial_inuse, cpu_partial_objects, free_objects;
+ 	ulong cpu_partial;
++	int n = 0;
+ 
+ 	free_objects = 0;
+ 
+@@ -19506,9 +19522,15 @@ count_cpu_partial(struct meminfo *si, int cpu)
+ 				return 0;
+ 			free_objects += cpu_partial_objects - cpu_partial_inuse;
+ 
+-			readmem(cpu_partial + OFFSET(page_next), KVADDR,
+-				&cpu_partial, sizeof(ulong), "page.next",
+-				RETURN_ON_ERROR);
++			if (!readmem(cpu_partial + OFFSET(page_next), KVADDR,
++			    &cpu_partial, sizeof(ulong), "page.next",
++			    RETURN_ON_ERROR))
++				break;
++			if (++n > 65536) {
++				error(INFO, "%s: partial list loop detected at %lx\n",
++				      si->curname, cpu_partial);
++				break;
++			}
+ 		}
+ 	}
+ 	return free_objects;
+@@ -19688,6 +19710,7 @@ do_cpu_partial_slub(struct meminfo *si, int cpu)
+ {
+ 	ulong cpu_slab_ptr;
+ 	void *partial;
++	int n = 0;
+ 
+ 	cpu_slab_ptr = ULONG(si->cache_buf + OFFSET(kmem_cache_cpu_slab)) +
+ 				kt->__per_cpu_offset[cpu];
+@@ -19714,9 +19737,14 @@ do_cpu_partial_slub(struct meminfo *si, int cpu)
+ 		if (!do_slab_slub(si, VERBOSE))
+ 			break;
+ 
+-		readmem((ulong)partial + OFFSET(page_next), KVADDR, &partial,
+-			sizeof(void *), "page.next", RETURN_ON_ERROR);
+-
++		if (!readmem((ulong)partial + OFFSET(page_next), KVADDR, &partial,
++		    sizeof(void *), "page.next", RETURN_ON_ERROR))
++			break;
++		if (++n > 65536) {
++			error(INFO, "%s: cpu partial list loop detected\n",
++			      si->curname);
++			break;
++		}
+ 	}
+ }
+ 
+diff --git a/netdump.c b/netdump.c
+index 0260aeb..dbfc7e3 100644
+--- a/netdump.c
++++ b/netdump.c
+@@ -808,6 +808,39 @@ read_netdump(int fd, void *bufptr, int cnt, ulong addr, physaddr_t paddr)
+ 			}
+ 		}
+ 	
++		if (!offset) {
++			/*
++			 * Some segments are collected with a p_paddr
++			 * that is not the arithmetic linear translation
++			 * of their p_vaddr (page-table mapped windows,
++			 * e.g. per-cpu units whose true physical pages
++			 * live away from the linear-map offset). For
++			 * those, match the original kernel virtual
++			 * address against the stored p_vaddr span; the
++			 * segment data is laid out in vaddr order so
++			 * the file offset computes the same way. A
++			 * physical address can never fall in a kernel
++			 * p_vaddr span, so this cannot misroute a
++			 * physical read that merely missed above.
++			 */
++			for (i = 0; i < nd->num_pt_load_segments; i++) {
++				pls = &nd->pt_load_segments[i];
++				if (pls->vaddr_start &&
++				    (addr >= pls->vaddr_start) &&
++				    (addr < pls->vaddr_end)) {
++					offset = (off_t)(addr -
++						pls->vaddr_start) +
++						pls->file_offset;
++					if (CRASHDEBUG(8))
++						fprintf(fp,
++						    "read_netdump: vaddr fallback: "
++						    "addr: %lx seg %d vaddr: %llx\n",
++						    addr, i,
++						    (ulonglong)pls->vaddr_start);
++					break;
++				}
++			}
++		}
+ 		if (!offset) {
+ 			if (CRASHDEBUG(8))
+ 				fprintf(fp, "read_netdump: READ_ERROR: "
+@@ -1775,6 +1808,8 @@ dump_Elf32_Phdr(Elf32_Phdr *prog, int store_pt_load_data)
+ 		pls->phys_end = pls->phys_start + prog->p_filesz;
+ 		pls->zero_fill = (prog->p_filesz == prog->p_memsz) ? 
+ 			0 : pls->phys_start + prog->p_memsz;
++		pls->vaddr_start = prog->p_vaddr;
++		pls->vaddr_end = prog->p_vaddr + prog->p_filesz;
+ 	}
+ 	netdump_print("                p_memsz: %lu (%lx)\n", prog->p_memsz,
+ 		prog->p_memsz);
+@@ -1864,6 +1899,8 @@ dump_Elf64_Phdr(Elf64_Phdr *prog, int store_pt_load_data)
+ 		pls->phys_end = pls->phys_start + prog->p_filesz;
+ 		pls->zero_fill = (prog->p_filesz == prog->p_memsz) ?
+ 			0 : pls->phys_start + prog->p_memsz;
++		pls->vaddr_start = prog->p_vaddr;
++		pls->vaddr_end = prog->p_vaddr + prog->p_filesz;
+ 	}
+ 	netdump_print("                p_memsz: %llu (%llx)\n", prog->p_memsz,
+ 		prog->p_memsz);
+diff --git a/netdump.h b/netdump.h
+index ffd60b8..973c6bd 100644
+--- a/netdump.h
++++ b/netdump.h
+@@ -53,6 +53,17 @@ struct pt_load_segment {
+ 	physaddr_t phys_start;
+ 	physaddr_t phys_end;
+ 	physaddr_t zero_fill;
++	/*
++	 * ELF p_vaddr span, for segments whose physical base differs
++	 * from the arithmetic linear-map translation of p_vaddr
++	 * (page-table mapped windows such as per-cpu units collected
++	 * with their true paddr): read_netdump() falls back to
++	 * matching the original kernel virtual address against this
++	 * span when the physical lookup misses. Zero-filled (unused)
++	 * when not stored.
++	 */
++	physaddr_t vaddr_start;
++	physaddr_t vaddr_end;
+ };
+ 
+ struct vmcore_data {
+diff --git a/task.c b/task.c
+index aa1af10..c3aac6a 100644
+--- a/task.c
++++ b/task.c
+@@ -8741,6 +8741,24 @@ clear_active_set(void)
+ /*
+  *  Search the active set tasks for instances of die or panic calls.
+  */
++static void
++safe_stack_dump(ulong base, ulong size)
++{
++	ulong a;
++
++	/*
++	 * get_active_set_panic_task() runs during session init, where a
++	 * single unmapped stack page (e.g. a freed module-band hole below
++	 * PAGE_OFFSET) would abort the whole session via raw_stack_dump's
++	 * FAULT_ON_ERROR reads. Skip stacks that are not fully mapped.
++	 */
++	for (a = base; a < base + size; a += PAGESIZE())
++		if (!accessible(a))
++			return;
++
++	raw_stack_dump(base, size);
++}
++
+ static ulong
+ get_active_set_panic_task()
+ {
+@@ -8760,7 +8778,7 @@ get_active_set_panic_task()
+ 			continue;
+ 
+         	open_tmpfile();
+-		raw_stack_dump(GET_STACKBASE(task), STACKSIZE());
++		safe_stack_dump(GET_STACKBASE(task), STACKSIZE());
+         	rewind(pc->tmpfile);
+ 
+ 		SEARCH_STACK_FOR_PANIC_DIE_AND_KEXEC_CALLERS();
+@@ -8788,7 +8806,7 @@ get_active_set_panic_task()
+ 				continue;
+ 
+ 	        	open_tmpfile();
+-			raw_stack_dump(tt->hardirq_ctx[i], SIZE(thread_union));
++			safe_stack_dump(tt->hardirq_ctx[i], SIZE(thread_union));
+ 	        	rewind(pc->tmpfile);
+ 	
+ 			SEARCH_STACK_FOR_PANIC_DIE_AND_KEXEC_CALLERS();
+@@ -8815,7 +8833,7 @@ get_active_set_panic_task()
+ 				continue;
+ 	
+ 	        	open_tmpfile();
+-			raw_stack_dump(tt->softirq_ctx[i], SIZE(thread_union));
++			safe_stack_dump(tt->softirq_ctx[i], SIZE(thread_union));
+ 	        	rewind(pc->tmpfile);
+ 	
+ 			SEARCH_STACK_FOR_PANIC_DIE_AND_KEXEC_CALLERS();
+diff --git a/tools.c b/tools.c
+index b5cbbb4..bcf84e5 100644
+--- a/tools.c
++++ b/tools.c
+@@ -6965,18 +6965,36 @@ percpu_counter_sum_positive(ulong fbc)
+ 	if (INVALID_MEMBER(percpu_counter_count))
+ 		return 0;
+ 
+-	readmem(fbc + OFFSET(percpu_counter_count), KVADDR, &ret,
+-		sizeof(long long), "percpu_counter.count", FAULT_ON_ERROR);
++	if (!readmem(fbc + OFFSET(percpu_counter_count), KVADDR, &ret,
++	    sizeof(long long), "percpu_counter.count",
++	    RETURN_ON_ERROR|QUIET))
++		return 0;
+ 
+ 	if (INVALID_MEMBER(percpu_counter_counters)) /* !CONFIG_SMP */
+ 		return (ret < 0) ? 0 : ret;
+ 
+-	readmem(fbc + OFFSET(percpu_counter_counters), KVADDR, &addr,
+-		sizeof(void *), "percpu_counter.counters", FAULT_ON_ERROR);
++	if (!readmem(fbc + OFFSET(percpu_counter_counters), KVADDR, &addr,
++	    sizeof(void *), "percpu_counter.counters",
++	    RETURN_ON_ERROR|QUIET))
++		return (ret < 0) ? 0 : ret;
++
++	/*
++	 * A task caught inside mm_init()/mmput() can expose an mm whose
++	 * rss_stat.counters is still NULL (or already freed); resolving the
++	 * per-CPU slot then yields a bare per_cpu_offset value that is not a
++	 * kernel address.  Keep the scalar count instead of aborting the
++	 * whole ps walk.
++	 */
++	if (!addr)
++		return (ret < 0) ? 0 : ret;
+ 
+ 	for (i = 0; i < kt->cpus; i++) {
+-		readmem(addr + kt->__per_cpu_offset[i], KVADDR, &count,
+-			sizeof(int), "percpu_counter.counters count", FAULT_ON_ERROR);
++		ulong caddr = addr + kt->__per_cpu_offset[i];
++
++		if (!IS_KVADDR(caddr) ||
++		    !readmem(caddr, KVADDR, &count, sizeof(int),
++		    "percpu_counter.counters count", RETURN_ON_ERROR|QUIET))
++			continue;
+ 		ret += count;
+ 	}
+ 
+-- 
+2.55.0
+

@@ -1,0 +1,497 @@
+From 1060f6418b241f940b6b256b9fb7da1c4198b4a1 Mon Sep 17 00:00:00 2001
+From: "dongqing.li" <dongqing.li@amlogic.com>
+Date: Tue, 15 Dec 2026 11:21:13 +0800
+Subject: [PATCH 2/2] ext: add ext command for minidump ext-drv data blocks
+
+Display the data blocks that drivers wrote through the minidump
+extension interface minidump_ext_drv_dump() (common_drivers
+drivers/memory_debug/minidump). Each block occupies one page-aligned
+PT_LOAD window whose content starts with the "amldata" magic:
+
+  0        8B "amldata\0"
+  8       16B driver tag (NUL terminated)
+  24       4B payload length (u32 little-endian)
+  28       4B crc32 of the payload (zlib semantics)
+  32     lenB payload
+  32+len   8B "amltail\0"
+
+The elf32 and elf64 phdr tables are read back from the dumpfile and
+every PT_LOAD is probed for the magic, so pending windows registered
+with p_offset == 0 are reported instead of silently skipped.
+
+  ext [list]        list the blocks (phdr index, tag, len, crc state,
+                    paddr, filesz, file offset)
+  ext <tag>         display one block, payload as a string (default)
+  ext -a            display all blocks with their payload
+  ext -d            display the payload as a hexdump (default is -s)
+
+The string payload is now printed line by line, preserving its newlines
+and indenting every payload line; the help examples show mem_layout.
+
+Signed-off-by: dongqing.li <dongqing.li@amlogic.com>
+---
+ defs.h        |   2 +
+ global_data.c |   1 +
+ help.c        |  41 ++++++
+ netdump.c     | 364 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 408 insertions(+)
+
+diff --git a/defs.h b/defs.h
+index 2aa4220..6b287e1 100644
+--- a/defs.h
++++ b/defs.h
+@@ -5560,6 +5560,7 @@ void cmd_fuser(void);        /* filesys.c */
+ void cmd_dev(void);          /* dev.c */
+ void cmd_gdb(void);          /* gdb_interface.c */
+ void cmd_net(void);          /* net.c */
++void cmd_ext(void);          /* netdump.c */
+ void cmd_extend(void);       /* extensions.c */
+ #if defined(S390) || defined(S390X)
+ void cmd_s390dbf(void);
+@@ -6142,6 +6143,7 @@ extern char *help_dev[];
+ extern char *help_dis[];
+ extern char *help_eval[];
+ extern char *help_exit[];
++extern char *help_ext[];
+ extern char *help_extend[];
+ extern char *help_files[];
+ extern char *help_foreach[];
+diff --git a/global_data.c b/global_data.c
+index 889103d..47d1341 100644
+--- a/global_data.c
++++ b/global_data.c
+@@ -79,6 +79,7 @@ struct command_table_entry linux_command_table[] = {
+ 	{"dis",     cmd_dis,     help_dis,     MINIMAL},
+ 	{"eval",    cmd_eval,    help_eval,    MINIMAL},
+ 	{"exit",    cmd_quit,    help_exit,    MINIMAL},
++	{"ext",     cmd_ext,     help_ext,     0},
+ 	{"extend",  cmd_extend,  help_extend,  MINIMAL},
+ 	{"files",   cmd_files,   help_files,   REFRESH_TASK_TABLE},
+ 	{"foreach", cmd_foreach, help_foreach, REFRESH_TASK_TABLE},
+diff --git a/help.c b/help.c
+index e970200..4f1f13a 100644
+--- a/help.c
++++ b/help.c
+@@ -2317,6 +2317,47 @@ char *help_btop[] = {
+ NULL               
+ };
+ 
++char *help_ext[] = {
++"ext",
++"minidump ext-drv data blocks",
++"[-a] [-s | -d] [tag | list]",
++"  This command displays the data blocks that drivers wrote through the",
++"  minidump extension interface minidump_ext_drv_dump() (common_drivers",
++"  drivers/memory_debug/minidump).  Each block is one page-aligned PT_LOAD",
++"  window whose content starts with the \"amldata\" magic, followed by a",
++"  16-byte driver tag, a 4-byte payload length, a 4-byte crc32 of the",
++"  payload (zlib semantics) and the \"amltail\" magic after the payload.",
++" ",
++"  With no argument, the blocks found in the dumpfile are listed.",
++" ",
++"     list  list the ext-drv blocks (same as no argument).",
++"      tag  display one block; the payload is shown as a string.",
++"       -a  display all blocks with their payload.",
++"       -s  display the payload as a string (default).",
++"       -d  display the payload as a hexdump.",
++" ",
++"\nEXAMPLES",
++"  List the ext-drv blocks:\n",
++"    %s> ext",
++"    ext: 1 ext-drv block(s), 0 pending PT_LOAD(s) (p_offset=0)",
++"      [0] phdr[1492] tag \"mem_layout\" len 235 crc 0x8cde175d (OK) pa 0x5dc00000 filesz 4096 off 0x3043348",
++" ",
++"  Display one block by tag, payload as string (kept line by line):\n",
++"    %s> ext mem_layout",
++"    ext: phdr[1492] tag \"mem_layout\"",
++"    ...",
++"    payload  (235 bytes, string):",
++"      Virtual kernel memory layout:",
++"          vmalloc : 0xf0800000 - 0xff800000   (  240 MB)",
++"          modules : 0xbc000000 - 0xbfe00000   (   62 MB)",
++"          ...",
++" ",
++"  Display all blocks with the payload as hexdump:\n",
++"    %s> ext -a -d",
++"\n",
++NULL
++};
++
+ char *help_extend[] = {
+ "extend",
+ "extend the %s command set",  
+diff --git a/netdump.c b/netdump.c
+index dbfc7e3..b8493db 100644
+--- a/netdump.c
++++ b/netdump.c
+@@ -5506,3 +5506,367 @@ void kdump_device_dump_info(FILE *ofp)
+ 		devdump_info(nd->nt_vmcoredd_array[i], offset, ofp);
+ 	}
+ }
++
++/*
++ * ext: display the ext-drv data blocks written by the minidump
++ * extension interface minidump_ext_drv_dump() (common_drivers
++ * drivers/memory_debug/minidump/mini_dump.c). Each block occupies
++ * one page-aligned PT_LOAD window whose content starts with the
++ * "amldata" magic:
++ *
++ *   0        8B "amldata\0"
++ *   8       16B tag (drv_name, NUL terminated)
++ *   24       4B payload length (u32 little-endian)
++ *   28       4B crc32 of the payload (zlib semantics)
++ *   32     lenB payload
++ *   32+len   8B "amltail\0"
++ *
++ * The fields are decoded little-endian: the minidump elf is always
++ * produced little-endian on ARM.
++ */
++
++#define EXT_MAGIC_SIZE  8
++#define EXT_TAG_SIZE    16
++#define EXT_HDR_SIZE    32      /* magic + tag + len + crc32 */
++#define EXT_TAIL_SIZE   8
++
++static const char ext_block_magic[EXT_MAGIC_SIZE] = "amldata";
++static const char ext_block_tail[EXT_TAIL_SIZE] = "amltail";
++
++struct ext_block {
++	int phdr;               /* phdr index in the elf */
++	off_t off;              /* p_offset in the dumpfile */
++	ulonglong vaddr;        /* p_vaddr */
++	ulonglong paddr;        /* p_paddr */
++	ulonglong filesz;       /* p_filesz */
++	char tag[EXT_TAG_SIZE + 1];
++	uint len;
++	uint crc_stored;
++	uint crc_calc;
++	int crc_ok;
++	int tail_ok;
++	unsigned char *payload;
++};
++
++static uint32_t
++ext_crc32(const unsigned char *buf, uint len)
++{
++	static uint32_t table[256];
++	static int ready;
++	uint32_t crc, c;
++	uint i;
++	int k;
++
++	if (!ready) {
++		for (i = 0; i < 256; i++) {
++			c = i;
++			for (k = 0; k < 8; k++)
++				c = (c & 1) ? 0xedb88320U ^ (c >> 1) : (c >> 1);
++			table[i] = c;
++		}
++		ready = 1;
++	}
++
++	crc = 0xffffffff;
++	for (i = 0; i < len; i++)
++		crc = table[(crc ^ buf[i]) & 0xff] ^ (crc >> 8);
++
++	return crc ^ 0xffffffff;
++}
++
++static uint32_t
++ext_le32(const unsigned char *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int
++ext_collect_blocks(struct ext_block **blocksp, uint *pendingp)
++{
++	struct ext_block *blocks = NULL, *b;
++	struct stat sb;
++	uint pending = 0;
++	ulonglong phoff, phsize;
++	int phnum, nblocks = 0, i, elf64;
++
++	*blocksp = NULL;
++	*pendingp = 0;
++
++	if (!nd->elf_header)
++		return -1;
++	if (fstat(nd->ndfd, &sb) < 0)
++		return -1;
++
++	elf64 = nd->elf64 != NULL;
++	phoff = elf64 ? (ulonglong)nd->elf64->e_phoff
++		      : (ulonglong)nd->elf32->e_phoff;
++	phnum = elf64 ? nd->elf64->e_phnum : nd->elf32->e_phnum;
++	phsize = elf64 ? sizeof(Elf64_Phdr) : sizeof(Elf32_Phdr);
++
++	for (i = 0; i < phnum; i++) {
++		ulonglong p_off, p_vaddr, p_paddr, p_filesz;
++		off_t base = (off_t)(phoff + i * phsize);
++		unsigned char hdr[EXT_HDR_SIZE];
++		char tail[EXT_TAIL_SIZE];
++		ulonglong win;
++
++		if (elf64) {
++			Elf64_Phdr ph;
++
++			if (pread(nd->ndfd, &ph, sizeof(ph), base) != sizeof(ph))
++				continue;
++			if (ph.p_type != PT_LOAD)
++				continue;
++			p_off = ph.p_offset;
++			p_vaddr = ph.p_vaddr;
++			p_paddr = ph.p_paddr;
++			p_filesz = ph.p_filesz;
++		} else {
++			Elf32_Phdr ph;
++
++			if (pread(nd->ndfd, &ph, sizeof(ph), base) != sizeof(ph))
++				continue;
++			if (ph.p_type != PT_LOAD)
++				continue;
++			p_off = ph.p_offset;
++			p_vaddr = ph.p_vaddr;
++			p_paddr = ph.p_paddr;
++			p_filesz = ph.p_filesz;
++		}
++
++		if (!p_off) {
++			if (p_filesz)
++				pending++;
++			continue;
++		}
++		if (p_off + EXT_HDR_SIZE > (ulonglong)sb.st_size)
++			continue;
++		if (pread(nd->ndfd, hdr, EXT_HDR_SIZE, (off_t)p_off) != EXT_HDR_SIZE)
++			continue;
++		if (memcmp(hdr, ext_block_magic, EXT_MAGIC_SIZE))
++			continue;
++
++		if ((b = realloc(blocks, (nblocks + 1) *
++					sizeof(struct ext_block))) == NULL) {
++			free(blocks);
++			return -1;
++		}
++		blocks = b;
++		b = &blocks[nblocks];
++		memset(b, 0, sizeof(*b));
++		b->phdr = i;
++		b->off = (off_t)p_off;
++		b->vaddr = p_vaddr;
++		b->paddr = p_paddr;
++		b->filesz = p_filesz;
++		memcpy(b->tag, hdr + EXT_MAGIC_SIZE, EXT_TAG_SIZE);
++		b->tag[EXT_TAG_SIZE] = '\0';
++		b->len = ext_le32(hdr + 24);
++		b->crc_stored = ext_le32(hdr + 28);
++
++		win = EXT_HDR_SIZE + (ulonglong)b->len + EXT_TAIL_SIZE;
++		if (win <= p_filesz &&
++		    p_off + win <= (ulonglong)sb.st_size &&
++		    (b->payload = malloc(b->len + 1)) != NULL) {
++			if (pread(nd->ndfd, b->payload, b->len,
++				  (off_t)(p_off + EXT_HDR_SIZE)) ==
++			    (ssize_t)b->len) {
++				b->payload[b->len] = '\0';
++				b->crc_calc = ext_crc32(b->payload, b->len);
++				b->crc_ok = (b->crc_calc == b->crc_stored);
++				if (pread(nd->ndfd, tail, EXT_TAIL_SIZE,
++					  (off_t)(p_off + EXT_HDR_SIZE +
++					  b->len)) == EXT_TAIL_SIZE)
++					b->tail_ok = !memcmp(tail,
++							ext_block_tail,
++							EXT_TAIL_SIZE);
++			} else {
++				free(b->payload);
++				b->payload = NULL;
++			}
++		}
++		nblocks++;
++	}
++
++	*blocksp = blocks;
++	*pendingp = pending;
++	return nblocks;
++}
++
++static void
++ext_display_list(struct ext_block *blocks, int nblocks, uint pending)
++{
++	int i;
++
++	fprintf(fp, "ext: %d ext-drv block(s), %u pending PT_LOAD(s) (p_offset=0)\n",
++		nblocks, pending);
++	if (!nblocks)
++		return;
++
++	for (i = 0; i < nblocks; i++) {
++		struct ext_block *b = &blocks[i];
++
++		fprintf(fp, "  [%d] phdr[%d] tag \"%s\" len %u crc 0x%08x (%s) pa 0x%llx filesz %llu off 0x%llx\n",
++			i, b->phdr, b->tag, b->len, b->crc_stored,
++			b->crc_ok ? "OK" : "MISMATCH",
++			b->paddr, b->filesz, (ulonglong)b->off);
++	}
++}
++
++static void
++ext_display_block(struct ext_block *b, int hexdump)
++{
++	ulonglong i;
++	int j, binary, at_line = 0;
++
++	fprintf(fp, "ext: phdr[%d] tag \"%s\"\n", b->phdr, b->tag);
++	fprintf(fp, "    p_offset = 0x%llx\n", (ulonglong)b->off);
++	fprintf(fp, "    p_vaddr  = 0x%llx\n", b->vaddr);
++	fprintf(fp, "    p_paddr  = 0x%llx\n", b->paddr);
++	fprintf(fp, "    p_filesz = 0x%llx (%llu bytes, page aligned block window)\n",
++		b->filesz, b->filesz);
++	fprintf(fp, "    len      = %u\n", b->len);
++	fprintf(fp, "    crc32    = stored 0x%08x, calc 0x%08x (%s)\n",
++		b->crc_stored, b->crc_calc, b->crc_ok ? "OK" : "MISMATCH");
++	fprintf(fp, "    tail     = %s\n", b->tail_ok ? "OK" : "MISMATCH");
++
++	if (!b->payload) {
++		fprintf(fp, "    payload  = unreadable or corrupt (len overruns the block window)\n");
++		return;
++	}
++
++	binary = 0;
++	for (i = 0; i < b->len; i++) {
++		unsigned char c = b->payload[i];
++
++		if (c == '\n' || c == '\r' || c == '\t')
++			continue;
++		if (c < 0x20 || c > 0x7e) {
++			binary = 1;
++			break;
++		}
++	}
++
++	if (!hexdump) {
++		fprintf(fp, "    payload  (%u bytes, string):\n", b->len);
++		for (i = 0; i < b->len; i++) {
++			unsigned char c = b->payload[i];
++
++			if (c == '\r')
++				continue;
++			if (c == '\n') {
++				if (at_line)
++					fprintf(fp, "\n");
++				at_line = 0;
++				continue;
++			}
++			if (!at_line) {
++				fprintf(fp, "      ");
++				at_line = 1;
++			}
++			fprintf(fp, "%c", (c >= 0x20 && c <= 0x7e) ? c : '.');
++		}
++		if (at_line)
++			fprintf(fp, "\n");
++		if (binary)
++			fprintf(fp, "    (non-printable content, use \"ext -d\" for a hexdump)\n");
++		return;
++	}
++
++	fprintf(fp, "    payload  (%u bytes, hexdump):\n", b->len);
++	for (i = 0; i < b->len; i += 16) {
++		int n = (b->len - i) > 16 ? 16 : (int)(b->len - i);
++
++		fprintf(fp, "      %08llx  ", i);
++		for (j = 0; j < 16; j++) {
++			if (j < n)
++				fprintf(fp, "%02x ", b->payload[i + j]);
++			else
++				fprintf(fp, "   ");
++			if (j == 7)
++				fprintf(fp, " ");
++		}
++		fprintf(fp, " |");
++		for (j = 0; j < n; j++) {
++			unsigned char c = b->payload[i + j];
++
++			fprintf(fp, "%c", (c >= 0x20 && c <= 0x7e) ? c : '.');
++		}
++		fprintf(fp, "|\n");
++	}
++}
++
++void
++cmd_ext(void)
++{
++	struct ext_block *blocks;
++	uint pending;
++	int nblocks, i, c, aflag = 0, sflag = 0, dflag = 0;
++	char *tag;
++
++	while ((c = getopt(argcnt, args, "ads")) != EOF) {
++		switch (c) {
++		case 'a':
++			aflag = 1;
++			break;
++		case 's':
++			sflag = 1;
++			break;
++		case 'd':
++			dflag = 1;
++			break;
++		default:
++			argerrs++;
++			break;
++		}
++	}
++	if (argerrs)
++		cmd_usage(pc->curcmd, SYNOPSIS);
++
++	if (sflag && dflag)
++		error(FATAL, "-s and -d are mutually exclusive\n");
++
++	tag = (optind < argcnt) ? args[optind] : NULL;
++	if (tag && aflag)
++		error(FATAL, "-a and a tag are mutually exclusive\n");
++	if (tag && STREQ(tag, "list"))
++		tag = NULL;
++
++	nblocks = ext_collect_blocks(&blocks, &pending);
++	if (nblocks < 0)
++		error(FATAL, "cannot access the dumpfile elf headers\n");
++	if (!nblocks) {
++		fprintf(fp, "ext: no ext-drv block (\"amldata\" magic) found, %u pending PT_LOAD(s)\n",
++			pending);
++		return;
++	}
++
++	if (tag) {
++		for (i = 0; i < nblocks; i++) {
++			if (STREQ(blocks[i].tag, tag))
++				break;
++		}
++		if (i == nblocks) {
++			fprintf(fp, "ext: tag \"%s\" not found, available tags:\n",
++				tag);
++			for (i = 0; i < nblocks; i++)
++				fprintf(fp, "  %s\n", blocks[i].tag);
++			goto out;
++		}
++		ext_display_block(&blocks[i], dflag);
++	} else if (aflag) {
++		for (i = 0; i < nblocks; i++) {
++			ext_display_block(&blocks[i], dflag);
++			if (i != nblocks - 1)
++				fprintf(fp, "---\n");
++		}
++	} else {
++		ext_display_list(blocks, nblocks, pending);
++	}
++
++out:
++	for (i = 0; i < nblocks; i++)
++		free(blocks[i].payload);
++	free(blocks);
++}
+-- 
+2.55.0
+

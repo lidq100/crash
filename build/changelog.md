@@ -72,3 +72,17 @@ aml: add aml_patch apply script and hook into mk.sh
     - aml_patch/0002-fix-kmem-i-s-error.patch
 ```
 
+
+## aml 2026.12.15  minidump arm32/arm64 adaptation + ext command
+```
+aml_patch list:
+- aml_patch/0003-aml-minidump-arm32-arm64-adaptation-for-page-table-m.patch
+- aml_patch/0004-ext-add-ext-command-for-minidump-ext-drv-data-blocks.patch
+
+features:
+- netdump: store PT_LOAD p_vaddr span, vaddr fallback in read_netdump
+- arm: modules_vaddr/end override from vmcoreinfo (aml 6.12 arm32 band)
+- task: safe_stack_dump pre-checks per-page accessibility
+- ext: new command for minidump_ext_drv_dump() data blocks
+  (list / tag / -a / -s string / -d hexdump, amldata block format)
+```
