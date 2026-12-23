@@ -86,3 +86,16 @@ features:
 - ext: new command for minidump_ext_drv_dump() data blocks
   (list / tag / -a / -s string / -d hexdump, amldata block format)
 ```
+
+
+## v1.6 2026.12.24  auto KASLR relocation from VMCOREINFO KERNELOFFSET
+```
+aml_patch list:
+- aml_patch/0005-symbols-support-vmcoreinfo-KASLR-via-KERNELOFFSET.patch
+
+features:
+- symbols: when a dump exports KERNELOFFSET in its VMCOREINFO note but
+  has no SYMBOL(_stext) (e.g. Amlogic minidump), derive the relocation
+  offset from KERNELOFFSET directly like --kaslr, so crash no longer
+  needs a manual --kaslr argument and stops reporting "do not match".
+```

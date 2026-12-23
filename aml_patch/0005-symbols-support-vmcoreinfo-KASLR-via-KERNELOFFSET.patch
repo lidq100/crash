@@ -1,0 +1,53 @@
+From c0844107f32edabd84f4de677a71563c2e11dfcf Mon Sep 17 00:00:00 2001
+From: "dongqing.li" <dongqing.li@amlogic.com>
+Date: Thu, 24 Dec 2026 02:25:35 +0800
+Subject: [PATCH] symbols: support vmcoreinfo KASLR via KERNELOFFSET
+
+Dumps that export KERNELOFFSET in the VMCOREINFO note without
+SYMBOL(_stext) (e.g. Amlogic minidump) could not be auto-relocated:
+derive_kaslr_offset() needs the relocated _stext to compare against
+the vmlinux symbol, so it returned early and every symbol lookup used
+the unrelocated address, ending in "vmlinux and dump do not match".
+
+When KERNELOFFSET is present and neither SYMBOL(_stext) nor an
+explicit --kaslr/--reloc is available, use KERNELOFFSET directly as
+the relocation offset, the same way --kaslr does.  Existing dumps
+that carry SYMBOL(_stext) keep their current derivation path.
+---
+ symbols.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/symbols.c b/symbols.c
+index 0509517..c78ea0d 100644
+--- a/symbols.c
++++ b/symbols.c
+@@ -669,9 +669,26 @@ kaslr_init(void)
+ 	} else if (KDUMP_DUMPFILE() || DISKDUMP_DUMPFILE()) {
+ 		/* Linux 3.14 */
+ 		if ((string = pc->read_vmcoreinfo("KERNELOFFSET"))) {
++			ulong kaslr_offset = htol(string, RETURN_ON_ERROR, NULL);
++
+ 			free(string);
+ 			kt->flags2 |= KASLR_CHECK;
+ 			st->_stext_vmlinux = UNINITIALIZED;
++
++			/*
++			 * Some dump producers (e.g. Amlogic minidump) export
++			 * KERNELOFFSET without SYMBOL(_stext) in VMCOREINFO.
++			 * Without the relocated _stext, derive_kaslr_offset()
++			 * cannot compute the offset, so fall back to the
++			 * KERNELOFFSET value itself, exactly as --kaslr does.
++			 */
++			if (!kt->vmcoreinfo._stext_SYMBOL &&
++			    !(kt->flags & RELOC_SET) &&
++			    kaslr_offset != BADVAL && kaslr_offset) {
++				kt->relocate = kaslr_offset * -1;
++				kt->flags |= RELOC_SET;
++				kt->flags2 |= KASLR;
++			}
+ 		}
+ 	}
+ 
+-- 
+2.55.0
+
