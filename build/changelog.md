@@ -99,3 +99,17 @@ features:
   offset from KERNELOFFSET directly like --kaslr, so crash no longer
   needs a manual --kaslr argument and stops reporting "do not match".
 ```
+
+## v1.7 2026.12.24  quiet expected fill_task_struct/fill_mm_struct read errors on compact minidump
+```
+aml_patch list:
+- aml_patch/0006-task-quiet-fill_task_struct-read-errors.patch
+
+features:
+- task: fill_task_struct() and fill_mm_struct() now use
+  RETURN_ON_ERROR|QUIET in dumpfile mode as well, so a compact minidump
+  that omits some task_struct/mm_struct pages no longer floods the
+  console with thousands of "read error ..." lines.  NULL return
+  semantics are unchanged; crash -d 1 still prints the individual
+  read errors.
+```

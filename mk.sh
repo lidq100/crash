@@ -51,7 +51,7 @@
 # Manually apply the a.patch to the corresponding files in gdb-16.2.patch
 #=================================================================
 
-LAST_VER="v1.6"
+LAST_VER="v1.7"
 
 show_help() {
 	echo ""
@@ -68,6 +68,7 @@ show_help() {
 	echo "  v1.4: 2026.09.22 update crash v9.0.3, fix irq -s, kmem -i error."
 	echo "  v1.5: 2026.12.15 support minidump parse, 32bit and 64bit."
 	echo "  v1.6: 2026.12.24 auto KASLR relocation from VMCOREINFO KERNELOFFSET."
+	echo "  v1.7: 2026.12.24 quiet expected fill_task_struct read errors on minidump."
 	echo ""
 	exit 1
 }

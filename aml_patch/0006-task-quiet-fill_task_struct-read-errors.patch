@@ -1,0 +1,44 @@
+From 3678bea620ce169b5c1d4dcf14fdeac0ec9d7119 Mon Sep 17 00:00:00 2001
+From: "dongqing.li" <dongqing.li@amlogic.com>
+Date: Thu, 24 Dec 2026 22:19:29 +0800
+Subject: [PATCH] task: quiet expected fill_task_struct/fill_mm_struct read
+ errors on minidump
+
+---
+ task.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/task.c b/task.c
+index c3aac6a..946f05e 100644
+--- a/task.c
++++ b/task.c
+@@ -3167,10 +3167,16 @@ fill_task_struct(ulong task)
+ 	if (XEN_HYPER_MODE())
+ 		return NULL;
+ 
++	/*
++	 * Amlogic compact minidump does not capture every task_struct,
++	 * so readmem() failures here are expected; QUIET suppresses
++	 * thousands of "read error ... fill_task_struct" lines while
++	 * still returning NULL to callers.  Use -d 1 to see them.
++	 */
+ 	if (!IS_LAST_TASK_READ(task)) { 
+         	if (!readmem(task, KVADDR, tt->task_struct, 
+ 	     		SIZE(task_struct), "fill_task_struct", 
+-	     		ACTIVE() ? (RETURN_ON_ERROR|QUIET) : RETURN_ON_ERROR)) {
++	     		RETURN_ON_ERROR|QUIET)) {
+ 			tt->last_task_read = 0;
+ 			return NULL;
+ 		}
+@@ -3258,7 +3264,7 @@ char *fill_mm_struct(ulong mm)
+ 	if (!IS_LAST_MM_READ(mm)) {
+         	if (!readmem(mm, KVADDR, tt->mm_struct,
+              		SIZE(mm_struct), "fill_mm_struct",
+-             		ACTIVE() ? (RETURN_ON_ERROR|QUIET) : RETURN_ON_ERROR)) {
++             		RETURN_ON_ERROR|QUIET)) {
+                 	tt->last_mm_read = 0;
+                 	return NULL;
+         	}
+-- 
+2.55.0
+
