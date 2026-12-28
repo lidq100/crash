@@ -1,13 +1,90 @@
-From 3678bea620ce169b5c1d4dcf14fdeac0ec9d7119 Mon Sep 17 00:00:00 2001
+From 99c6dbf04f3ddff517f078493bb3167d1e679563 Mon Sep 17 00:00:00 2001
 From: "dongqing.li" <dongqing.li@amlogic.com>
 Date: Thu, 24 Dec 2026 22:19:29 +0800
 Subject: [PATCH] task: quiet expected fill_task_struct/fill_mm_struct read
  errors on minidump
 
 ---
- task.c | 10 ++++++++--
- 1 file changed, 8 insertions(+), 2 deletions(-)
+ kernel.c | 48 +++++++++++++++++++++++++++++++++++++++++++++---
+ task.c   | 10 ++++++++--
+ 2 files changed, 53 insertions(+), 5 deletions(-)
 
+diff --git a/kernel.c b/kernel.c
+index 144ae43..aaac598 100644
+--- a/kernel.c
++++ b/kernel.c
+@@ -1423,6 +1423,8 @@ verify_namelist()
+ 	char buffer3[BUFSIZE/2];
+ 	char buffer4[BUFSIZE/2];
+ 	char buffer5[BUFSIZE*2];
++	char vmlinux_banner[BUFSIZE/2];
++	char vmlinux_version[BUFSIZE/2];
+ 	char *p1;
+ 	FILE *pipe;
+ 	int found;
+@@ -1444,8 +1446,38 @@ verify_namelist()
+ 	target_smp = strstr(kt->utsname.version, " SMP ") ? TRUE : FALSE;
+ 	namelist_smp = FALSE;
+ 
+-	if (get_linux_banner_from_vmlinux(buffer, sizeof(buffer)) &&
+-	    strstr(buffer, kt->proc_version)) {
++	/*
++	 * Always show the dump and vmlinux linux version strings, so a
++	 * mismatched vmlinux is caught up front.
++	 */
++	vmlinux_version[0] = '\0';
++	if (get_linux_banner_from_vmlinux(vmlinux_banner,
++					  sizeof(vmlinux_banner))) {
++		vmlinux_banner[sizeof(vmlinux_banner) - 1] = '\0';
++		strncpy(vmlinux_version, strip_linefeeds(vmlinux_banner),
++			sizeof(vmlinux_version) - 1);
++		vmlinux_version[sizeof(vmlinux_version) - 1] = '\0';
++	}
++	{
++		const char *dump_name =
++			(pc->dumpfile && strlen(pc->dumpfile)) ?
++			pc->dumpfile : "minidump";
++		const char *vmlinux_name = namelist ? namelist : "vmlinux";
++		int name_width = strlen(dump_name);
++
++		if (strlen(vmlinux_name) > (size_t)name_width)
++			name_width = strlen(vmlinux_name);
++		fprintf(fp, "\n%-*s: %s\n", name_width, dump_name,
++			kt->proc_version);
++		fprintf(fp, "%-*s: %s\n\n", name_width, vmlinux_name,
++			vmlinux_version[0] ? vmlinux_version : "(unknown)");
++	}
++	fflush(fp);
++
++	if (vmlinux_version[0] &&
++	    strstr(vmlinux_version, kt->proc_version)) {
++		strncpy(buffer, vmlinux_version, sizeof(buffer) - 1);
++		buffer[sizeof(buffer) - 1] = '\0';
+ 		found = TRUE;
+ 		goto found;
+ 	}
+@@ -1516,10 +1548,20 @@ found:
+ 		return;
+ 	}
+ 
+-	if (!(pc->flags & SYSMAP_ARG)) 
++	if (!(pc->flags & SYSMAP_ARG)) {
++		if (vmlinux_version[0] &&
++		    !strstr(vmlinux_version, kt->proc_version)) {
++			fprintf(fp, "****************************************************************************************************\n");
++			fprintf(fp, "* ERROR: vmlinux mismatch! vmlinux does NOT match dump linux version.  Please replace vmlinux!\n");
++			fprintf(fp, "*        Google GKI-2.0 vmlinux is: symbols/vmlinux.tar.gz,\n");
++			fprintf(fp, "*        AML NON-GKI    vmlinux is: symbols/vmlinux\n");
++			fprintf(fp, "****************************************************************************************************\n\n");
++			fflush(fp);
++		}
+ 		error(WARNING, 
+ 		    "kernel version inconsistency between vmlinux and %s\n\n",
+ 			ACTIVE() ? "live memory" : "dumpfile");
++	}
+ 		 
+         if (CRASHDEBUG(1)) {
+ 		error(WARNING, 
 diff --git a/task.c b/task.c
 index c3aac6a..946f05e 100644
 --- a/task.c

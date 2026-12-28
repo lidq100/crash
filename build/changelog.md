@@ -100,7 +100,7 @@ features:
   needs a manual --kaslr argument and stops reporting "do not match".
 ```
 
-## v1.7 2026.12.24  quiet expected fill_task_struct/fill_mm_struct read errors on compact minidump
+## v1.7 2026.12.24  quiet expected fill_task_struct read errors + vmlinux version check
 ```
 aml_patch list:
 - aml_patch/0006-task-quiet-fill_task_struct-read-errors.patch
@@ -112,4 +112,11 @@ features:
   console with thousands of "read error ..." lines.  NULL return
   semantics are unchanged; crash -d 1 still prints the individual
   read errors.
+- kernel: print the minidump and vmlinux linux version strings, labeled
+  with the filenames passed on the command line and aligned on the colon,
+  on every startup; if
+  they do not match, print a prominent ERROR block before the existing
+  version inconsistency warning, prompting the user to replace vmlinux
+  (Google GKI-2.0 vmlinux is symbols/vmlinux.tar.gz, AML NON-GKI
+  vmlinux is symbols/vmlinux).
 ```

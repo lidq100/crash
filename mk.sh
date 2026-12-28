@@ -68,7 +68,7 @@ show_help() {
 	echo "  v1.4: 2026.09.22 update crash v9.0.3, fix irq -s, kmem -i error."
 	echo "  v1.5: 2026.12.15 support minidump parse, 32bit and 64bit."
 	echo "  v1.6: 2026.12.24 auto KASLR relocation from VMCOREINFO KERNELOFFSET."
-	echo "  v1.7: 2026.12.24 quiet expected fill_task_struct read errors on minidump."
+	echo "  v1.7: 2026.12.24 quiet fill_task_struct read errors and check vmlinux version."
 	echo ""
 	exit 1
 }
